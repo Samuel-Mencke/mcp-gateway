@@ -1,0 +1,12 @@
+{
+  "name": "chatgpt-mcp-server-admin",
+  "version": "3.0.0",
+  "type": "module",
+  "private": true,
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0"
+  },
+  "scripts": {
+    "start": "node server.mjs"
+  }
+}
