@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { WorkflowStore, runWorkflow } from "./workflow-store.mjs";
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import http from "node:http";
@@ -19,6 +20,8 @@ const ROOT = "/home/samuel/mcp-ssh-proxy";
 const STATE_DIR = "/home/samuel/.mcp-gateway";
 const REGISTRY_PATH = path.join(STATE_DIR, "registry.json");
 const AUDIT_PATH = path.join(STATE_DIR, "audit.jsonl");
+const WORKFLOW_PATH = path.join(STATE_DIR, "workflows.json");
+const workflowStore = new WorkflowStore(WORKFLOW_PATH);
 const ARTIFACT_DIR = path.join(STATE_DIR, "artifacts");
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 const CHILD_IDLE_MS = 10 * 60 * 1000;
@@ -732,6 +735,16 @@ const tools = [
     },
   },
   {
+    name: "workflow_save",
+    description: "Save a reusable workflow of allowlisted core gateway tool calls.",
+    inputSchema: { type: "object", properties: { name: { type: "string" }, description: { type: "string", default: "" }, steps: { type: "array", minItems: 1, maxItems: 25, items: { type: "object", properties: { tool: { type: "string", enum: ["execute_command", "service_control", "docker_ps", "system_info", "list_directory", "read_file", "write_file", "electron_test", "windows_desktop_job", "windows_ui"] }, arguments: { type: "object" } }, required: ["tool", "arguments"], additionalProperties: false } }, overwrite: { type: "boolean", default: false } }, required: ["name", "description", "steps"], additionalProperties: false },
+  },
+  { name: "workflow_list", description: "List saved workflows.", inputSchema: { type: "object", properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: "workflow_get", description: "Get a saved workflow.", inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"], additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: "workflow_delete", description: "Delete a saved workflow.", inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"], additionalProperties: false } },
+  { name: "workflow_run", description: "Run a saved workflow in order, stopping at the first failure. Use dry_run to validate without device side effects.", inputSchema: { type: "object", properties: { name: { type: "string" }, dry_run: { type: "boolean", default: false } }, required: ["name"], additionalProperties: false } },
+  { name: "assistant_status", description: "Return compact live status for all devices, gateway services, and available tool count.", inputSchema: { type: "object", properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
+  {
     name: "gateway_bootstrap",
     description: "Return the public bootstrap document with connection URL, transport, and discovery tool names.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
@@ -841,14 +854,16 @@ function createServerForSession() {
     { name: "Samuel Universal MCP Gateway", version: "4.0.0" },
     {
       capabilities: { tools: {} },
-      instructions: "This single remote MCP endpoint is Samuel's universal tool gateway. Start with gateway_status and search_tools. If the needed capability is missing, call ensure_capability: it searches the complete mirrored official MCP Registry, provisions a supported server in a restricted runtime, probes its MCP handshake and tools, and makes it available without changing the client URL. Then use call_mcp_tool. Core tools handle current web search, Context7 docs, server/laptop/Windows administration, and interactive Windows/Electron testing. Device mapping is fixed: server = Ubuntu homeserver; laptop = CachyOS laptop; pc = Windows 11 desktop at User@samuel-pc. For an Electron app, run electron_test action full, launch it, inspect every window and feature with windows_ui, capture screenshots, and iterate on failures. Never invent missing third-party credentials and do not claim complete coverage without reporting which scripts, windows, and flows were actually exercised.",
+      instructions: "This single remote MCP endpoint is Samuel's universal tool gateway. Start with gateway_status and search_tools. If the needed capability is missing, call ensure_capability: it searches the complete mirrored official MCP Registry, provisions a supported server in a restricted runtime, probes its MCP handshake and tools, and makes it available without changing the client URL. Then use call_mcp_tool. Core tools handle current web search, Context7 docs, server/laptop/Windows administration, and interactive Windows/Electron testing. Use workflow_save/list/get/delete to manage durable multi-step routines and workflow_run with dry_run first to validate them; workflows run only allowlisted core tools and stop on failure. Use assistant_status for a compact live operational overview. Device mapping is fixed: server = Ubuntu homeserver; laptop = CachyOS laptop; pc = Windows 11 desktop at User@samuel-pc. For an Electron app, run electron_test action full, launch it, inspect every window and feature with windows_ui, capture screenshots, and iterate on failures. Never invent missing third-party credentials and do not claim complete coverage without reporting which scripts, windows, and flows were actually exercised.",
     },
   );
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const name = request.params.name;
-    const args = request.params.arguments || {};
-    await audit(name, args);
+  server.setRequestHandler(CallToolRequestSchema, async (request) => dispatchGatewayTool(request.params.name, request.params.arguments || {}));
+  return server;
+}
+
+async function dispatchGatewayTool(name, args = {}, { auditCall = true } = {}) {
+    if (auditCall) await audit(name, args);
     try {
       if (name === "gateway_status") {
         const registry = await loadRegistry();
@@ -1056,6 +1071,41 @@ function createServerForSession() {
 
       // ─── Registry / Bootstrap passthrough tools ───
 
+      if (name === "workflow_save") return asText({ ok: true, workflow: await workflowStore.save(args, Boolean(args.overwrite)) });
+      if (name === "workflow_list") return asText({ workflows: await workflowStore.list() });
+      if (name === "workflow_get") return asText(await workflowStore.get(args.name));
+      if (name === "workflow_delete") return asText(await workflowStore.delete(args.name));
+      if (name === "workflow_run") {
+        const workflow = await workflowStore.get(args.name);
+        return asText(await runWorkflow(workflow, {
+          dryRun: Boolean(args.dry_run),
+          execute: async (tool, toolArgs) => {
+            const result = await dispatchGatewayTool(tool, toolArgs);
+            const text = childResultText(result);
+            if (result?.isError) throw new Error(text || `Tool ${tool} failed`);
+            try {
+              const parsed = JSON.parse(text);
+              if (parsed?.exit_code !== undefined && parsed.exit_code !== 0) throw new Error(`Tool ${tool} exited with code ${parsed.exit_code}`);
+              if (parsed?.ok === false) throw new Error(parsed.error || `Tool ${tool} reported failure`);
+            } catch (error) {
+              if (error instanceof SyntaxError) { /* Non-JSON output can still be successful. */ }
+              else throw error;
+            }
+            return text;
+          },
+        }));
+      }
+      if (name === "assistant_status") {
+        const checks = await Promise.all(Object.keys(HOSTS).map(async (target) => {
+          const result = await runShell({ target, timeout: 12, command: target === "pc" ? "hostname" : "hostname" });
+          return [target, { online: result.exit_code === 0, latency_ms: result.duration_ms, host: result.exit_code === 0 ? result.stdout.trim().slice(0, 80) : undefined }];
+        }));
+        const serviceNames = ["mcp-universal", "mcp-router", "mcp-ssh-proxy"];
+        const serviceResult = await runShell({ target: "server", timeout: 12, command: `for s in ${serviceNames.map(q).join(" ")}; do printf '%s=' "$s"; systemctl is-active "$s" 2>/dev/null || true; done` });
+        const services = Object.fromEntries(serviceResult.stdout.trim().split(/\n/).filter(Boolean).map((line) => { const [service, status] = line.split("="); return [service, status || "unknown"]; }));
+        return asText({ at: new Date().toISOString(), devices: Object.fromEntries(checks), services, tool_count: tools.length });
+      }
+
       if (name === "gateway_bootstrap") {
         return asText({
           name: "Samuel Universal MCP",
@@ -1137,8 +1187,6 @@ function createServerForSession() {
       await audit(name, args, `error:${err.message}`);
       return { isError: true, content: [{ type: "text", text: `Error: ${err.message}` }] };
     }
-  });
-  return server;
 }
 
 function authorized(req) {
