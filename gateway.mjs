@@ -1101,7 +1101,7 @@ async function dispatchGatewayTool(name, args = {}, { auditCall = true } = {}) {
           return [target, { online: result.exit_code === 0, latency_ms: result.duration_ms, host: result.exit_code === 0 ? result.stdout.trim().slice(0, 80) : undefined }];
         }));
         const serviceNames = ["mcp-universal", "mcp-router", "mcp-ssh-proxy"];
-        const serviceResult = await runShell({ target: "server", timeout: 12, command: `for s in ${serviceNames.map(q).join(" ")}; do printf '%s=' "$s"; systemctl is-active "$s" 2>/dev/null || true; done` });
+        const serviceResult = await runShell({ target: "server", timeout: 12, command: `for s in ${serviceNames.map(q).join(" ")}; do printf '%s=' "$s"; systemctl --user is-active "$s" 2>/dev/null || true; done` });
         const services = Object.fromEntries(serviceResult.stdout.trim().split(/\n/).filter(Boolean).map((line) => { const [service, status] = line.split("="); return [service, status || "unknown"]; }));
         return asText({ at: new Date().toISOString(), devices: Object.fromEntries(checks), services, tool_count: tools.length });
       }
