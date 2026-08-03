@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
+import os from "node:os";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -16,8 +17,9 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 
 const PORT = Number.parseInt(process.env.MCP_PORT || "8787", 10);
-const ROOT = "/home/samuel/mcp-ssh-proxy";
-const STATE_DIR = "/home/samuel/.mcp-gateway";
+const ROOT = process.env.MCP_GATEWAY_ROOT || import.meta.dirname;
+const STATE_DIR = process.env.MCP_STATE_DIR || path.join(os.homedir(), ".mcp-gateway");
+const PUBLIC_URL = process.env.MCP_PUBLIC_URL || `http://localhost:${PORT}`;
 const REGISTRY_PATH = path.join(STATE_DIR, "registry.json");
 const AUDIT_PATH = path.join(STATE_DIR, "audit.jsonl");
 const WORKFLOW_PATH = path.join(STATE_DIR, "workflows.json");
@@ -28,30 +30,34 @@ const CHILD_IDLE_MS = 10 * 60 * 1000;
 
 const HOSTS = {
   server: {
-    os: "linux",
+    os: process.env.MCP_SERVER_OS || "linux",
     mode: "local",
-    user: "samuel",
+    user: process.env.MCP_SERVER_USER || os.userInfo().username,
     host: "localhost",
-    home: "/home/samuel",
-    label: "Ubuntu homeserver",
-  },
-  laptop: {
-    os: "linux",
-    mode: "ssh",
-    user: "samuelm",
-    host: "cachyos-laptop",
-    home: "/home/samuelm",
-    label: "CachyOS laptop via Tailscale",
-  },
-  pc: {
-    os: "windows",
-    mode: "ssh",
-    user: "User",
-    host: "samuel-pc",
-    home: "C:\\Users\\User",
-    label: "Windows 11 desktop via Tailscale/OpenSSH",
+    home: process.env.MCP_SERVER_HOME || os.homedir(),
+    label: process.env.MCP_SERVER_LABEL || "Local server",
   },
 };
+if (process.env.MCP_LAPTOP_HOST) {
+  HOSTS.laptop = {
+    os: "linux",
+    mode: "ssh",
+    user: process.env.MCP_LAPTOP_USER || os.userInfo().username,
+    host: process.env.MCP_LAPTOP_HOST,
+    home: process.env.MCP_LAPTOP_HOME || `/home/${process.env.MCP_LAPTOP_USER || os.userInfo().username}`,
+    label: process.env.MCP_LAPTOP_LABEL || `Linux laptop (${process.env.MCP_LAPTOP_HOST})`,
+  };
+}
+if (process.env.MCP_PC_HOST) {
+  HOSTS.pc = {
+    os: "windows",
+    mode: "ssh",
+    user: process.env.MCP_PC_USER || "User",
+    host: process.env.MCP_PC_HOST,
+    home: process.env.MCP_PC_HOME || `C:\\Users\\${process.env.MCP_PC_USER || "User"}`,
+    label: process.env.MCP_PC_LABEL || `Windows PC (${process.env.MCP_PC_HOST})`,
+  };
+}
 
 const DEFAULT_REGISTRY = [
   {
@@ -103,11 +109,11 @@ const DEFAULT_REGISTRY = [
       "chromium",
       "--isolated",
       "--output-dir",
-      "/home/samuel/.mcp-gateway/artifacts/playwright",
+      path.join(ARTIFACT_DIR, "playwright"),
     ],
     env: {
-      PLAYWRIGHT_BROWSERS_PATH: "/home/samuel/.cache/ms-playwright",
-      TMPDIR: "/home/samuel/.cache/mcp-tmp",
+      PLAYWRIGHT_BROWSERS_PATH: path.join(os.homedir(), ".cache", "ms-playwright"),
+      TMPDIR: path.join(os.homedir(), ".cache", "mcp-tmp"),
     },
     enabled: true,
     tags: ["browser", "testing", "web", "e2e"],
@@ -126,7 +132,7 @@ const DEFAULT_REGISTRY = [
     name: "Official sandboxed filesystem server",
     kind: "stdio",
     command: "npx",
-    args: ["-y", "@modelcontextprotocol/server-filesystem@latest", "/home/samuel"],
+    args: ["-y", "@modelcontextprotocol/server-filesystem@latest", os.homedir()],
     enabled: true,
     tags: ["files", "server"],
   },
@@ -136,7 +142,7 @@ const DEFAULT_REGISTRY = [
     kind: "stdio",
     command: "npx",
     args: ["-y", "@modelcontextprotocol/server-memory@latest"],
-    env: { MEMORY_FILE_PATH: "/home/samuel/.mcp-gateway/memory.jsonl" },
+    env: { MEMORY_FILE_PATH: path.join(STATE_DIR, "memory.jsonl") },
     enabled: true,
     tags: ["memory", "knowledge"],
   },
@@ -272,7 +278,7 @@ async function runWindowsPowerShell(script, timeout = 60) {
       "-o", "ConnectTimeout=8",
       "-o", "ServerAliveInterval=15",
       "-o", "ServerAliveCountMax=2",
-      "User@samuel-pc",
+      `${HOSTS.pc.user}@${HOSTS.pc.host}`,
       "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", psEncoded(script),
     ],
     clampTimeout(timeout, 3600) + 15,
@@ -310,7 +316,8 @@ async function runShell({ target = "server", command, timeout = 60, cwd, sudo = 
 async function runWindowsJob(job, waitSeconds = undefined) {
   const id = `job-${Date.now()}-${randomBytes(4).toString("hex")}`;
   const payload = Buffer.from(JSON.stringify(job), "utf8").toString("base64");
-  const base = "C:\\Users\\User\\.samuel-mcp-runner";
+  const pcHome = HOSTS.pc.home;
+  const base = `${pcHome}\\.samuel-mcp-runner`;
   const jobPath = `${base}\\jobs\\${id}.json`;
   const resultPath = `${base}\\results\\${id}.json`;
   const write = await runWindowsPowerShell(
@@ -386,7 +393,7 @@ async function getChild(serverId) {
     cached.lastUsed = Date.now();
     return cached;
   }
-  const client = new Client({ name: "samuel-mcp-gateway", version: "4.0.0" }, { capabilities: {} });
+  const client = new Client({ name: "mcp-gateway", version: "4.0.0" }, { capabilities: {} });
   let transport;
   if (entry.kind === "remote") {
     const headers = {};
@@ -462,9 +469,9 @@ function childResultJson(result) {
 
 const targetProp = {
   type: "string",
-  enum: ["server", "laptop", "pc"],
+  enum: Object.keys(HOSTS),
   default: "server",
-  description: "server = Ubuntu homeserver, laptop = CachyOS laptop, pc = Windows 11 desktop.",
+  description: `Available targets: ${Object.keys(HOSTS).join(", ")}.`,
 };
 
 const tools = [
@@ -854,7 +861,7 @@ function createServerForSession() {
     { name: "Samuel Universal MCP Gateway", version: "4.0.0" },
     {
       capabilities: { tools: {} },
-      instructions: "This single remote MCP endpoint is Samuel's universal tool gateway. Start with gateway_status and search_tools. If the needed capability is missing, call ensure_capability: it searches the complete mirrored official MCP Registry, provisions a supported server in a restricted runtime, probes its MCP handshake and tools, and makes it available without changing the client URL. Then use call_mcp_tool. Core tools handle current web search, Context7 docs, server/laptop/Windows administration, and interactive Windows/Electron testing. Use workflow_save/list/get/delete to manage durable multi-step routines and workflow_run with dry_run first to validate them; workflows run only allowlisted core tools and stop on failure. Use assistant_status for a compact live operational overview. Device mapping is fixed: server = Ubuntu homeserver; laptop = CachyOS laptop; pc = Windows 11 desktop at User@samuel-pc. For an Electron app, run electron_test action full, launch it, inspect every window and feature with windows_ui, capture screenshots, and iterate on failures. Never invent missing third-party credentials and do not claim complete coverage without reporting which scripts, windows, and flows were actually exercised.",
+      instructions: `This single remote MCP endpoint is the universal tool gateway. Start with gateway_status and search_tools. If the needed capability is missing, call ensure_capability: it searches the complete mirrored official MCP Registry, provisions a supported server in a restricted runtime, probes its MCP handshake and tools, and makes it available without changing the client URL. Then use call_mcp_tool. Core tools handle current web search, Context7 docs, server/laptop/Windows administration, and interactive Windows/Electron testing. Use workflow_save/list/get/delete to manage durable multi-step routines and workflow_run with dry_run first to validate them; workflows run only allowlisted core tools and stop on failure. Use assistant_status for a compact live operational overview. Device mapping: ${Object.entries(HOSTS).map(([k,v]) => `${k} = ${v.label}`).join("; ")}. For an Electron app, run electron_test action full, launch it, inspect every window and feature with windows_ui, capture screenshots, and iterate on failures. Never invent missing third-party credentials and do not claim complete coverage without reporting which scripts, windows, and flows were actually exercised.`,
     },
   );
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
@@ -867,13 +874,14 @@ async function dispatchGatewayTool(name, args = {}, { auditCall = true } = {}) {
     try {
       if (name === "gateway_status") {
         const registry = await loadRegistry();
-        const win = await runWindowsPowerShell(`Get-Content -Raw -LiteralPath 'C:\\Users\\User\\.samuel-mcp-runner\\status.json' -ErrorAction SilentlyContinue`, 15);
+        const winRunnerPath = HOSTS.pc ? `${HOSTS.pc.home}\\.samuel-mcp-runner\\status.json` : null;
+        const win = winRunnerPath ? await runWindowsPowerShell(`Get-Content -Raw -LiteralPath '${winRunnerPath}' -ErrorAction SilentlyContinue`, 15) : { stdout: "", stderr: "", exit_code: -1 };
         let runner = null;
         try { runner = JSON.parse(win.stdout.trim()); } catch { runner = { reachable: false, raw: win.stdout, error: win.stderr }; }
         return asText({
           name: "Samuel Universal MCP Gateway",
           version: "4.0.0",
-          endpoint: "https://mcp.samuelm.de/all",
+          endpoint: `${PUBLIC_URL}/all`,
           devices: HOSTS,
           enabled_servers: registry.filter((s) => s.enabled).map((s) => s.id),
           active_children: [...childCache.keys()],
@@ -1026,7 +1034,8 @@ async function dispatchGatewayTool(name, args = {}, { auditCall = true } = {}) {
         return asText(await runShell({ target: args.target, timeout: 120, command }));
       }
       if (name === "windows_runner_status") {
-        const result = await runWindowsPowerShell(`Get-Content -Raw -LiteralPath 'C:\\Users\\User\\.samuel-mcp-runner\\status.json'; Get-ScheduledTaskInfo -TaskName 'Samuel MCP Desktop Runner' | Select-Object LastRunTime,LastTaskResult | ConvertTo-Json`, 30);
+        const runnerStatusPath = HOSTS.pc ? `${HOSTS.pc.home}\\.samuel-mcp-runner\\status.json` : null;
+        const result = runnerStatusPath ? await runWindowsPowerShell(`Get-Content -Raw -LiteralPath '${runnerStatusPath}'; Get-ScheduledTaskInfo -TaskName 'Samuel MCP Desktop Runner' | Select-Object LastRunTime,LastTaskResult | ConvertTo-Json`, 30) : { stdout: JSON.stringify({ reachable: false, error: "No PC device configured" }), stderr: "", exit_code: -1 };
         return asText(result);
       }
       if (name === "windows_ui") {
@@ -1037,7 +1046,7 @@ async function dispatchGatewayTool(name, args = {}, { auditCall = true } = {}) {
         if (args.window) command.push("-w", String(args.window));
         command.push(...(args.extra_args || []).map(String));
         if (!command.includes("--json") && !["invoke", "click", "set-value", "send-keys", "focus", "hover", "drag", "touch", "pen", "scroll", "scroll-into-view"].includes(args.action)) command.push("--json");
-        return asText(await runWindowsJob({ action: "run", command, timeout: clampTimeout(args.timeout || 120, 3600), cwd: "C:\\Users\\User" }));
+        return asText(await runWindowsJob({ action: "run", command, timeout: clampTimeout(args.timeout || 120, 3600), cwd: HOSTS.pc.home }));
       }
       if (name === "windows_screenshot") {
         const command = ["winapp", "ui", "screenshot", String(args.selector || "window")];
@@ -1045,7 +1054,7 @@ async function dispatchGatewayTool(name, args = {}, { auditCall = true } = {}) {
         if (args.window) command.push("-w", String(args.window));
         if (args.capture_screen) command.push("--capture-screen");
         command.push("--json");
-        const result = await runWindowsJob({ action: "run", command, timeout: 120, cwd: "C:\\Users\\User" });
+        const result = await runWindowsJob({ action: "run", command, timeout: 120, cwd: HOSTS.pc.home });
         let parsed;
         try { parsed = JSON.parse(result.stdout); } catch { parsed = result.stdout; }
         const serialized = JSON.stringify(parsed);
@@ -1067,7 +1076,7 @@ async function dispatchGatewayTool(name, args = {}, { auditCall = true } = {}) {
         const script = `$ErrorActionPreference='Continue'; $pkg=Get-Content -Raw package.json | ConvertFrom-Json; function Has([string]$n){return $null -ne $pkg.scripts.$n}; function RunStep([string]$n,[scriptblock]$b){Write-Output ('===== '+$n+' ====='); & $b; Write-Output ('EXIT='+$LASTEXITCODE)}; switch(${psq(args.action)}) { 'analyze' { [pscustomobject]@{name=$pkg.name;version=$pkg.version;main=$pkg.main;scripts=$pkg.scripts;dependencies=$pkg.dependencies;devDependencies=$pkg.devDependencies;node=(node --version);npm=(npm --version);git=(git status --short)} | ConvertTo-Json -Depth 8 } 'install' { if(Test-Path package-lock.json){npm ci}else{npm install} } 'audit' { npm audit --audit-level=moderate } 'lint' { if(Has 'lint'){npm run lint}else{Write-Output 'NO_LINT_SCRIPT'} } 'typecheck' { if(Has 'typecheck'){npm run typecheck}elseif(Has 'check'){npm run check}else{npx tsc --noEmit} } 'unit' { if(Has 'test:unit'){npm run test:unit}elseif(Has 'test'){npm test}else{Write-Output 'NO_UNIT_TEST_SCRIPT'} } 'e2e' { if(Has 'test:e2e'){npm run test:e2e}elseif(Has 'e2e'){npm run e2e}else{npx playwright test} } 'build' { if(Has 'build'){npm run build}elseif(Has 'compile'){npm run compile}else{Write-Output 'NO_BUILD_SCRIPT'} } 'package' { if(Has 'make'){npm run make}elseif(Has 'package'){npm run package}elseif(Has 'dist'){npm run dist}else{Write-Output 'NO_PACKAGE_SCRIPT'} } 'full' { if(Test-Path package-lock.json){RunStep 'INSTALL' {npm ci}}else{RunStep 'INSTALL' {npm install}}; RunStep 'AUDIT' {npm audit --audit-level=moderate}; if(Has 'lint'){RunStep 'LINT' {npm run lint}}; if(Has 'typecheck'){RunStep 'TYPECHECK' {npm run typecheck}}elseif(Has 'check'){RunStep 'CHECK' {npm run check}}; if(Has 'test:unit'){RunStep 'UNIT' {npm run test:unit}}elseif(Has 'test'){RunStep 'UNIT' {npm test}}; if(Has 'test:e2e'){RunStep 'E2E' {npm run test:e2e}}elseif(Has 'e2e'){RunStep 'E2E' {npm run e2e}}; if(Has 'build'){RunStep 'BUILD' {npm run build}}; if(Has 'make'){RunStep 'PACKAGE' {npm run make}}elseif(Has 'package'){RunStep 'PACKAGE' {npm run package}}elseif(Has 'dist'){RunStep 'PACKAGE' {npm run dist}} } }`;
         return asText(await runWindowsJob({ action: "run", command: ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script], cwd: project, timeout }));
       }
-      if (name === "windows_desktop_job") return asText(await runWindowsJob({ action: args.action || "run", command: args.command, cwd: args.cwd || "C:\\Users\\User", timeout: clampTimeout(args.timeout || 600, 3600), env: args.env || {} }));
+      if (name === "windows_desktop_job") return asText(await runWindowsJob({ action: args.action || "run", command: args.command, cwd: args.cwd || HOSTS.pc.home, timeout: clampTimeout(args.timeout || 600, 3600), env: args.env || {} }));
 
       // ─── Registry / Bootstrap passthrough tools ───
 
@@ -1101,7 +1110,7 @@ async function dispatchGatewayTool(name, args = {}, { auditCall = true } = {}) {
           return [target, { online: result.exit_code === 0, latency_ms: result.duration_ms, host: result.exit_code === 0 ? result.stdout.trim().slice(0, 80) : undefined }];
         }));
         const serviceNames = ["mcp-universal", "mcp-router", "mcp-ssh-proxy"];
-        const serviceResult = await runShell({ target: "server", timeout: 12, command: `for s in ${serviceNames.map(q).join(" ")}; do printf '%s=' "$s"; systemctl --user is-active "$s" 2>/dev/null || true; done` });
+        const serviceResult = await runShell({ target: "server", timeout: 12, command: `for s in ${serviceNames.map(q).join(" ")}; do printf '%s=' "$s"; systemctl is-active "$s" 2>/dev/null || systemctl --user is-active "$s" 2>/dev/null || true; done` });
         const services = Object.fromEntries(serviceResult.stdout.trim().split(/\n/).filter(Boolean).map((line) => { const [service, status] = line.split("="); return [service, status || "unknown"]; }));
         return asText({ at: new Date().toISOString(), devices: Object.fromEntries(checks), services, tool_count: tools.length });
       }
@@ -1110,8 +1119,8 @@ async function dispatchGatewayTool(name, args = {}, { auditCall = true } = {}) {
         return asText({
           name: "Samuel Universal MCP",
           transport: "streamable-http",
-          legacy_endpoint: "https://mcp.samuelm.de/mcp",
-          universal_endpoint: "https://mcp.samuelm.de/all",
+          legacy_endpoint: `${PUBLIC_URL}/mcp`,
+          universal_endpoint: `${PUBLIC_URL}/all`,
           authentication: { tailscale: true, bearer_supported: true },
           discovery: { status: "gateway_status", search: "search_tools", ensure: "ensure_capability", invoke: "call_mcp_tool" },
         });
@@ -1168,12 +1177,12 @@ async function dispatchGatewayTool(name, args = {}, { auditCall = true } = {}) {
       if (name === "get_connection_instructions") {
         const token = (await fs.readFile(path.join(STATE_DIR, "token"), "utf8").catch(() => "")).trim();
         const allClients = {
-          "claude": { name: "Claude Code", config: { type: "url", url: "https://mcp.samuelm.de/all", transport: "http", headers: { Authorization: `Bearer ${token}` } } },
-          "codex": { name: "OpenAI Codex CLI", config: { mcpServers: { "samuel-universal": { type: "streamable-http", url: "https://mcp.samuelm.de/all", headers: { Authorization: `Bearer ${token}` } } } } },
-          "hermes": { name: "Hermes Agent", config: { type: "streamable-http", url: "https://mcp.samuelm.de/all", headers: { Authorization: `Bearer ${token}` } } },
-          "gemini": { name: "Gemini CLI", config: { mcpServers: { "samuel-universal": { url: "https://mcp.samuelm.de/all", transport: "streamable-http", headers: { Authorization: `Bearer ${token}` } } } } },
-          "opencode": { name: "OpenCode", config: { mcp: { "samuel-universal": { type: "streamable-http", url: "https://mcp.samuelm.de/all", headers: { Authorization: `Bearer ${token}` } } } } },
-          "cursor": { name: "Cursor", config: { mcpServers: { "samuel-universal": { url: "https://mcp.samuelm.de/all", transport: "streamable-http", headers: { Authorization: `Bearer ${token}` } } } } },
+          "claude": { name: "Claude Code", config: { type: "url", url: `${PUBLIC_URL}/all`, transport: "http", headers: { Authorization: `Bearer ${token}` } } },
+          "codex": { name: "OpenAI Codex CLI", config: { mcpServers: { "samuel-universal": { type: "streamable-http", url: `${PUBLIC_URL}/all`, headers: { Authorization: `Bearer ${token}` } } } } },
+          "hermes": { name: "Hermes Agent", config: { type: "streamable-http", url: `${PUBLIC_URL}/all`, headers: { Authorization: `Bearer ${token}` } } },
+          "gemini": { name: "Gemini CLI", config: { mcpServers: { "samuel-universal": { url: `${PUBLIC_URL}/all`, transport: "streamable-http", headers: { Authorization: `Bearer ${token}` } } } } },
+          "opencode": { name: "OpenCode", config: { mcp: { "samuel-universal": { type: "streamable-http", url: `${PUBLIC_URL}/all`, headers: { Authorization: `Bearer ${token}` } } } } },
+          "cursor": { name: "Cursor", config: { mcpServers: { "samuel-universal": { url: `${PUBLIC_URL}/all`, transport: "streamable-http", headers: { Authorization: `Bearer ${token}` } } } } },
         };
         if (args.client) {
           const key = String(args.client).toLowerCase();

@@ -1,0 +1,12 @@
+node_modules/
+backups/
+*.bak
+*.bak-*
+.env
+.env.*
+!.env.example
+*.json.bak
+secrets.env
+token
+*.log
+.mcp-gateway/

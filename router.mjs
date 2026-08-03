@@ -1,14 +1,19 @@
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import crypto from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
 
 const PORT = Number.parseInt(process.env.MCP_ROUTER_PORT || '8798', 10);
-const LEGACY = { host: '127.0.0.1', port: 8787 };
-const UNIVERSAL = { host: '127.0.0.1', port: 8799 };
-const CATALOG = '/home/samuel/.mcp-gateway/autobroker/catalog.json';
-const STATE = '/home/samuel/.mcp-gateway/autobroker/state.json';
-const TOKEN_FILE = '/home/samuel/.mcp-gateway/token';
-const ISSUER = 'https://mcp.samuelm.de';
+const LEGACY = { host: '127.0.0.1', port: Number.parseInt(process.env.MCP_LEGACY_PORT || '8787', 10) };
+const UNIVERSAL = { host: '127.0.0.1', port: Number.parseInt(process.env.MCP_UNIVERSAL_PORT || '8799', 10) };
+const STATE_DIR = process.env.MCP_STATE_DIR || path.join(os.homedir(), '.mcp-gateway');
+const CATALOG = path.join(STATE_DIR, 'autobroker', 'catalog.json');
+const STATE = path.join(STATE_DIR, 'autobroker', 'state.json');
+const TOKEN_FILE = path.join(STATE_DIR, 'token');
+const ISSUER = process.env.MCP_PUBLIC_URL || `http://localhost:${PORT}`;
+const TOKEN_USER = process.env.MCP_TOKEN_USER || os.userInfo().username;
+const TOKEN_HOST = process.env.MCP_TOKEN_HOST || os.hostname();
 
 // ─── OAuth2 PKCE In-Memory Store ───
 // Stores code_verifier + state per authorization request
@@ -16,21 +21,21 @@ const authCodes = new Map(); // code → { code_challenge, code_challenge_method
 const CODE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 const bootstrap = {
-  name: 'Samuel Universal MCP',
+  name: 'MCP Universal Gateway',
   version: '2.0.0',
-  setup_url: 'https://mcp.samuelm.de',
+  setup_url: ISSUER,
   transport: 'streamable-http',
-  legacy_endpoint: 'https://mcp.samuelm.de/mcp',
-  universal_endpoint: 'https://mcp.samuelm.de/all',
-  catalog_url: 'https://mcp.samuelm.de/catalog',
-  client_config_url: 'https://mcp.samuelm.de/client-config',
-  recommended_mcp_url: 'https://mcp.samuelm.de/all',
-  legacy_mcp_url: 'https://mcp.samuelm.de/mcp',
+  legacy_endpoint: `${ISSUER}/mcp`,
+  universal_endpoint: `${ISSUER}/all`,
+  catalog_url: `${ISSUER}/catalog`,
+  client_config_url: `${ISSUER}/client-config`,
+  recommended_mcp_url: `${ISSUER}/all`,
+  legacy_mcp_url: `${ISSUER}/mcp`,
   authentication: {
     tailscale: true,
     bearer_supported: true,
     type: 'bearer',
-    token_source_for_tailscale_agents: 'ssh samuel@server cat /home/samuel/.mcp-gateway/token',
+    token_source_for_tailscale_agents: `ssh ${TOKEN_USER}@${TOKEN_HOST} cat ${TOKEN_FILE}`,
     header: 'Authorization: Bearer ***',
     warning: 'Never print or commit the token. Read it directly over Tailscale SSH and store it in the client secret or environment mechanism.'
   },
@@ -52,15 +57,15 @@ const bootstrap = {
     get_catalog_version: 'get_catalog_version',
     get_connection_instructions: 'get_connection_instructions'
   },
-  devices: {
-    server: 'Ubuntu homeserver (local execution)',
-    laptop: 'CachyOS laptop over Tailscale',
-    pc: 'Windows 11 desktop over Tailscale with interactive Windows/Electron automation'
-  },
+  devices: Object.fromEntries(Object.entries({
+    server: 'Local server (local execution)',
+    laptop: 'Linux laptop over SSH/Tailscale',
+    pc: 'Windows desktop over SSH/Tailscale with interactive Windows/Electron automation'
+  }).filter(([k]) => k === 'server')), // Only 'server' by default; router doesn't know HOSTS
   autonomous_setup: [
-    'Read this bootstrap document from https://mcp.samuelm.de/',
-    'Read the bearer token over Tailscale SSH: ssh samuel@server cat /home/samuel/.mcp-gateway/token',
-    'Add https://mcp.samuelm.de/all as a Streamable HTTP MCP server with the Authorization header',
+    `Read this bootstrap document from ${ISSUER}/`,
+    `Read the bearer token over Tailscale SSH: ssh ${TOKEN_USER}@${TOKEN_HOST} cat ${TOKEN_FILE}`,
+    `Add ${ISSUER}/all as a Streamable HTTP MCP server with the Authorization header`,
     'Call gateway_status, then search_tools for the task at hand',
     'If a capability is missing, call ensure_capability — it searches the full official MCP Registry and provisions in a restricted Docker runtime',
     'Use sync_agent_knowledge to add current gateway instructions to the active project'
@@ -101,7 +106,23 @@ function proxy(req, res, target, rewrittenPath) {
     path: rewrittenPath,
     headers
   }, upstreamRes => {
+    const contentType = (upstreamRes.headers['content-type'] || '').toLowerCase();
+    const isSSE = contentType.includes('text/event-stream');
     res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);
+
+    if (isSSE) {
+      // SSE keepalive: inject comment frames every 15s to prevent idle timeout
+      const PING = ': ping\n\n';
+      let pingTimer = setInterval(() => {
+        try { res.write(PING); } catch { clearInterval(pingTimer); }
+      }, 15000);
+      const cleanup = () => clearInterval(pingTimer);
+      res.on('close', cleanup);
+      res.on('error', cleanup);
+      upstreamRes.on('end', cleanup);
+      upstreamRes.on('error', cleanup);
+    }
+
     upstreamRes.pipe(res);
   });
   upstream.on('error', err => {
@@ -301,13 +322,13 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/client-config') {
     json(res, 200, {
       generic: {
-        name: 'samuel-universal',
+        name: 'mcp-universal',
         url: bootstrap.recommended_mcp_url,
         transport: 'streamable-http',
-        headers: { Authorization: 'Bearer ${SAMUEL_MCP_TOKEN}' }
+        headers: { Authorization: 'Bearer ${MCP_BEARER_TOKEN}' }
       },
       environment: {
-        variable: 'SAMUEL_MCP_TOKEN',
+        variable: 'MCP_BEARER_TOKEN',
         obtain_without_displaying: bootstrap.authentication.token_source_for_tailscale_agents
       },
       instruction: 'Adapt the generic entry to the current coding agent MCP configuration format. Do not ask the user for the token when Tailscale SSH is available.'
